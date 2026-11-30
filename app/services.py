@@ -2,7 +2,7 @@
 import uuid
 
 from psycopg.errors import UniqueViolation
-from sqlalchemy import func, select, text
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -22,6 +22,7 @@ from app.models import (
     Device,
     Maintenance,
 )
+from app.schemas import DeviceDetail, MaintenanceOut
 from app.serials import normalize_serial, serial_xact_lock, validate_serial
 
 
@@ -112,6 +113,8 @@ def add_maintenance(
             )
         record = Maintenance(device_id=device.id, description=description)
         session.add(record)
+        # 同事务维护每设备检修计数：归并凭它给出迁移条数，无需扫描检修表
+        device.maintenance_count += 1
         session.flush()
         session.commit()
         session.refresh(record)
@@ -125,8 +128,69 @@ def list_devices(session: Session, *, include_removed: bool = False):
     return list(session.scalars(stmt.order_by(Device.created_at, Device.id)))
 
 
-def get_device_detail(session: Session, device_id: uuid.UUID) -> Device:
-    return get_device_or_404(session, device_id)
+def get_device_detail(session: Session, device_id: uuid.UUID) -> DeviceDetail:
+    """设备详情：设备状态与检修清单取自同一事务快照（REPEATABLE READ）。
+
+    归并只改设备行的别名指针，检修行保持原样，因此这里按别名归组：
+
+    - 在役（含被保留）设备：清单 = 自己 + 所有并入它的设备的检修，
+      记录中的设备 ID 一律显示为本设备（保留）ID，检修 ID 不变；
+    - 已移除设备：返回空清单——这些检修只能通过保留 ID 查到。
+
+    整个读取在 REPEATABLE READ 快照内完成：与归并并发时，
+    状态与清单要么同时是归并前、要么同时是归并后，不会混杂。
+    """
+    # 结束可能残留的空闲事务，确保隔离级别在事务开始前设置生效
+    session.rollback()
+    session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+    try:
+        device = session.get(Device, device_id)
+        if device is None:
+            raise DeviceNotFoundError(f"设备 {device_id} 不存在")
+
+        maintenances: list[MaintenanceOut] = []
+        if device.status != STATUS_REMOVED:
+            # 同组成员：自己 + merged_into_id 指向自己的被移除设备
+            group_ids = list(
+                session.scalars(
+                    select(Device.id).where(
+                        or_(
+                            Device.id == device.id,
+                            Device.merged_into_id == device.id,
+                        )
+                    )
+                )
+            )
+            rows = session.scalars(
+                select(Maintenance)
+                .where(Maintenance.device_id.in_(group_ids))
+                .order_by(Maintenance.created_at, Maintenance.id)
+            ).all()
+            maintenances = [
+                MaintenanceOut(
+                    id=row.id,
+                    # 记录中的设备 ID 显示为保留 ID（物理行不改写）
+                    device_id=device.id,
+                    description=row.description,
+                    created_at=row.created_at,
+                )
+                for row in rows
+            ]
+
+        detail = DeviceDetail(
+            id=device.id,
+            serial=device.serial,
+            serial_norm=device.serial_norm,
+            status=device.status,
+            merged_into_id=device.merged_into_id,
+            created_at=device.created_at,
+            maintenances=maintenances,
+        )
+        session.commit()
+        return detail
+    except Exception:
+        session.rollback()
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -151,17 +215,13 @@ def find_duplicate_groups(session: Session):
                 .order_by(Device.created_at, Device.id)
             )
         )
-        maintenance_count = session.scalar(
-            select(func.count(Maintenance.id)).where(
-                Maintenance.device_id.in_([d.id for d in devices])
-            )
-        )
         groups.append(
             {
                 "serial_norm": norm,
                 "variants": sorted({d.serial for d in devices}),
                 "device_count": len(devices),
-                "maintenance_count": maintenance_count or 0,
+                # 直接汇总每设备计数，不扫描检修表
+                "maintenance_count": sum(d.maintenance_count for d in devices),
                 "devices": devices,
             }
         )
@@ -173,12 +233,22 @@ def merge_devices(
 ) -> dict:
     """归并同一序列号（忽略大小写）下的重号设备。
 
+    优化后的归并**不扫描、不改写检修表**，与组内检修记录数量无关：
+
+    1. 检修行保持原 `device_id` 不动，被移除设备行上的
+       `merged_into_id` 作为别名指针，查询时按别名归组；
+    2. 迁移条数直接读取各被移除设备的 `maintenance_count`
+       （由检修登记在同一事务内维护，启动迁移已回填历史数据）。
+
+    计数在序列号咨询锁内读取：与归并并发的补录若已先于归并提交，
+    其计数已包含在内；未提交的补录排队拿到锁后会看到设备已移除，
+    按 410 拒绝，不会漏计也不会多计。
+
     步骤在单个事务内完成，任一步失败整组回滚、保持原状：
       1. 锁住该序列号；
       2. 找到同组在役设备，校验保留 ID 属于该组且组内至少两条；
-      3. 其余设备的检修记录全部改挂到保留 ID；
-      4. 其余设备标记为 removed；
-      5. 提交。
+      3. 其余设备标记为 removed 并指向保留 ID；
+      4. 提交。
     """
     try:
         validate_serial(raw_serial)
@@ -207,24 +277,21 @@ def merge_devices(
                     f"保留的设备 ID {keep_device_id} 不属于序列号 {raw_serial} 的重号组"
                 )
 
-            remove_ids = [d.id for d in devices if d.id != keep_device_id]
+            removed = [d for d in devices if d.id != keep.id]
 
-            migrated = session.execute(
-                Maintenance.__table__.update()
-                .where(Maintenance.device_id.in_(remove_ids))
-                .values(device_id=keep.id)
-            ).rowcount
+            # 迁移条数 = 各被移除设备名下的检修计数之和（含归并提交前
+            # 已成功写入的并发补录）；只读设备行，不触碰检修表
+            migrated = sum(d.maintenance_count for d in removed)
 
-            for device in devices:
-                if device.id != keep.id:
-                    device.status = STATUS_REMOVED
-                    device.merged_into_id = keep.id
+            for device in removed:
+                device.status = STATUS_REMOVED
+                device.merged_into_id = keep.id
 
             session.flush()
             session.commit()
             return {
                 "kept_device_id": keep.id,
-                "removed_device_ids": remove_ids,
+                "removed_device_ids": [d.id for d in removed],
                 "migrated_maintenance_count": migrated,
             }
     except (NoDuplicatesError, InvalidSerialError):

@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
 from app.database import Base, SessionLocal, engine
+from app.migrate import run_migrations
 from app.models import Device, Maintenance
 
 # (原始序列号, 检修描述列表)；故意保留不同大小写制造重号
@@ -38,6 +39,8 @@ def wait_for_database(max_attempts: int = 30, delay: float = 1.0) -> None:
 
 def seed() -> None:
     Base.metadata.create_all(bind=engine)
+    # 兼容既有数据卷：补列、回填历史检修计数、补索引（幂等）
+    run_migrations(engine)
     with SessionLocal() as session:
         # 幂等：已有任何设备数据则跳过
         existing = session.scalar(select(Device.id).limit(1))
@@ -46,7 +49,11 @@ def seed() -> None:
             return
 
         for serial, descriptions in SAMPLE_DEVICES:
-            device = Device(serial=serial, serial_norm=serial.upper())
+            device = Device(
+                serial=serial,
+                serial_norm=serial.upper(),
+                maintenance_count=len(descriptions),
+            )
             session.add(device)
             session.flush()
             for description in descriptions:

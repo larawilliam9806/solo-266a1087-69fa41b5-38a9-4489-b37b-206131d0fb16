@@ -2,7 +2,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Index, String, Text, Uuid, func
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -17,6 +17,8 @@ class Device(Base):
         # 普通索引，加速按归一化序列号查重；重号清零后可再建唯一索引
         Index("ix_devices_serial_norm", "serial_norm"),
         Index("ix_devices_status", "status"),
+        # 归并别名查询：按保留 ID 反查全组被移除设备
+        Index("ix_devices_merged_into_id", "merged_into_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -35,6 +37,11 @@ class Device(Base):
         ForeignKey("devices.id", ondelete="SET NULL"),
         nullable=True,
     )
+    # 该设备名下检修记录的物理条数。由检修登记在同一事务内 +1 维护，
+    # 历史数据由启动迁移一次性回填；归并直接读它，不再扫描检修表。
+    maintenance_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -45,8 +52,11 @@ class Device(Base):
         onupdate=func.now(),
     )
 
+    # 注意：不要给该关系配置 selectin 等急加载策略——
+    # 否则每次加载设备（含归并）都会顺带扫描检修表。
+    # 详情接口按 merged_into_id 别名显式归组查询，不依赖此关系。
     maintenances: Mapped[list["Maintenance"]] = relationship(
-        back_populates="device", lazy="selectin"
+        back_populates="device"
     )
 
 

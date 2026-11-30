@@ -6,8 +6,9 @@
 - 序列号仅允许英文字母和数字，**查重忽略大小写**（归一化为大写）；
 - 已有号拒绝新登记；同一新号并发登记最多成功一笔；
 - 运维查询重号组，选择保留的设备 ID 归并：同组检修全部归入保留 ID，其余设备移除；
+- 归并**不扫描、不改写检修表**（别名归组 + 每设备检修计数），耗时与检修记录量无关；
 - 归并失败整组回滚、保持原状；
-- 与归并并发的检修若成功提交，之后一定能从保留 ID 查到；
+- 与归并并发的检修若成功提交，之后一定能从保留 ID 查到，且计入本次迁移条数；
 - 向已移除 ID 登记检修明确报错，其他设备登记/检修不受影响；
 - 重号清零后可启用数据库级唯一约束（部分唯一索引），启用期间登记不中断，
   启用失败可重试，重号始终被拦截。
@@ -20,7 +21,8 @@ docker compose up --build
 
 - PostgreSQL 16：`localhost:5432`，库名/用户/口令均为 `app/app`（见 `docker-compose.yml`）；
 - API：`http://localhost:8000`，交互式文档 `http://localhost:8000/docs`；
-- 容器启动时自动执行 `app/seed.py`：建表并幂等写入重号样例数据。
+- 容器启动时自动执行 `app/seed.py`：建表、对既有数据卷执行幂等增量迁移
+  （补 `maintenance_count` 列并回填历史计数），并幂等写入重号样例数据。
 
 样例数据（`app/seed.py`）：
 
@@ -91,27 +93,49 @@ curl -s -X POST http://localhost:8000/api/v1/unique-constraint/enable
 “查重 → 插入 → 提交”，因此同号并发登记被串行化，最多一笔成功，其余拿到
 `409 serial_conflict`。不同序列号使用不同锁键，互不阻塞。
 
-### 3. 归并的原子性
+### 3. 归并：别名归组，不触碰检修表
 
-归并在**单事务 + 同序列号咨询锁**内完成：
+同一序列号下可能积压多年检修记录，若归并时物理改写检修表，同号操作都得
+等整批记录改完。优化后的归并**只更新设备行**，与检修记录量无关：
 
 1. 锁内读取同组全部在役设备，校验保留 ID 属于该组且组内至少 2 条；
-2. 一条 `UPDATE` 把其余设备的检修记录 `device_id` 全部改挂到保留 ID；
-3. 其余设备置 `status='removed'`、`merged_into_id=保留ID`；
-4. 提交。任一步失败立即回滚，整组保持原状（测试 `test_merge_rolls_back_when_failed`）。
+2. 其余设备置 `status='removed'`、`merged_into_id=保留ID`（这就是“别名”）；
+3. 迁移条数 = 各被移除设备的 `maintenance_count` 之和（见下节），
+   不扫描、不改写 `maintenances` 表；
+4. 提交。任一步失败立即回滚，整组设备状态与检修归属保持原状
+   （测试 `test_merge_rolls_back_when_failed`）。
 
-### 4. 归并与检修并发
+检修行始终保持原 `device_id` 不动（**检修 ID 照旧**），查询时按别名归组：
+
+- `GET /devices/{保留ID}`：汇总自己 + 所有 `merged_into_id` 指向它的设备的检修，
+  记录中的设备 ID 一律**显示为保留 ID**；
+- `GET /devices/{被移除ID}`：返回空检修清单——这些检修只能从保留 ID 查到；
+- 归并与查询并发时，详情接口在 **REPEATABLE READ** 快照内读取设备状态与
+  检修清单，两者始终反映同一时点，不会混杂归并前后的状态。
+
+### 4. 每设备检修计数与启动迁移（沿用既有数据卷）
+
+`devices.maintenance_count` 记录该设备名下的检修条数：
+
+- 检修登记在同一事务内对计数 `+1`（与插入同行提交，不会丢更新）；
+- 归并直接读取计数求和得到迁移条数，因此**归并请求完全不访问检修表**；
+- 既有数据卷由启动迁移一次性兼容（`app/migrate.py`，seed 与 API lifespan
+  均调用、幂等可重跑）：`ALTER TABLE ... ADD COLUMN IF NOT EXISTS` 补列、
+  从检修表**一次性**回填历史计数、补 `merged_into_id` 索引。
+  回填只发生在启动时，不在任何请求路径上。
+
+### 5. 归并与检修并发
 
 检修登记取**同一把序列号咨询锁**，并在加锁后重新读取设备状态：
 
-- 检修先拿锁并提交 → 归并随后拿锁，该检修随同组记录一起迁到保留 ID，
+- 检修先拿锁并提交 → 归并随后拿锁，该检修的计数已包含在迁移条数内，
   之后可从保留 ID 查到；
 - 归并先拿锁并提交 → 检修排队拿到锁后发现设备已 `removed`，返回
   `410 device_removed`，不会产生孤儿检修。
 
 该交错由 `scripts/stress_concurrency.py` 各 50 轮确定性验证，另含 50 轮真实线程并发。
 
-### 5. 数据库级唯一约束
+### 6. 数据库级唯一约束
 
 重号清零后通过
 
@@ -137,13 +161,15 @@ export DATABASE_URL='postgresql+psycopg://app@localhost:5432/snm'
 python -m app.seed                      # 建表 + 样例数据（幂等）
 uvicorn app.main:app --reload
 
-pytest -q                               # 14 个用例，需可连接 PostgreSQL
+pytest -q                               # 18 个用例，需可连接 PostgreSQL
 bash scripts/e2e.sh                     # 端到端流程（需 jq）
 python scripts/stress_concurrency.py    # 并发交错压测
 ```
 
 测试覆盖：序列号校验、忽略大小写冲突、12 线程并发登记仅 1 笔成功、
-归并迁移与回滚、已移除设备 410、归并/检修并发两种时序、
+归并迁移与回滚、归并全程不触碰检修表（SQL 监听断言）、
+归并提交前并发补录计入迁移条数、保留/被移除 ID 的归组可见性、
+已移除设备 410、归并/检修并发两种时序、查询与归并并发的快照一致性、
 唯一索引启用/拦截/失败重试与幂等。
 
 ## 六、目录结构
@@ -153,13 +179,14 @@ app/
   config.py        环境变量与常量
   database.py      SQLAlchemy 引擎/会话
   models.py        Device / Maintenance ORM
+  migrate.py       既有数据卷的幂等增量迁移（补列/回填计数/补索引）
   serials.py       序列号校验、归一化、咨询锁
   schemas.py       Pydantic 模型
   exceptions.py    业务异常与 HTTP 状态码映射
   services.py      登记、检修、查重、归并、唯一约束
   routers.py       HTTP 路由
   main.py          FastAPI 入口与异常处理
-  seed.py          幂等建表与重号样例
+  seed.py          幂等建表、迁移与重号样例
 tests/             pytest 用例
 scripts/           e2e.sh 端到端脚本、stress_concurrency.py 并发压测
 Dockerfile / docker-compose.yml / requirements.txt

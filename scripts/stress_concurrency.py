@@ -1,28 +1,35 @@
 """并发交错的确定性验证（顺序模拟两种加锁时序）+ 真实并发抽测。
 
 模式 A（检修先拿锁提交，归并后拿锁）：
-    先 add_maintenance 再 merge -> 检修成功且最终能从保留 ID 查到。
+    先 add_maintenance 再 merge -> 检修成功且最终能从保留 ID 查到，
+    且计入归并返回的迁移条数。
 模式 B（归并先拿锁提交，检修后拿锁）：
     先 merge 再 add_maintenance -> 检修拿到锁后发现设备已移除，报 DeviceRemovedError。
 
-真实线程并发（不保证先后）由 stress_concurrency_threads.py 验证不变量。
+归并优化后不再改写检修表：检修行保持原 device_id，
+通过设备行的 merged_into_id 别名在查询时归组；
+迁移条数来自每设备检修计数（检修登记同事务维护）。
+
+真实线程并发（不保证先后）由 threaded_smoke 验证不变量。
 """
 import threading
-
-from sqlalchemy import select
 
 from app.database import Base, SessionLocal, engine
 from app.exceptions import DeviceRemovedError
 from app.models import Device, Maintenance
-from app.services import add_maintenance, merge_devices
+from app.services import add_maintenance, get_device_detail, merge_devices
 
 ROUNDS = 50
 
 
 def setup_pair(idx: int):
     with SessionLocal() as s:
-        d1 = Device(serial=f"Dd{idx}", serial_norm=f"DD{idx}")
-        d2 = Device(serial=f"dd{idx}", serial_norm=f"DD{idx}")
+        d1 = Device(
+            serial=f"Dd{idx}", serial_norm=f"DD{idx}", maintenance_count=1
+        )
+        d2 = Device(
+            serial=f"dd{idx}", serial_norm=f"DD{idx}", maintenance_count=1
+        )
         s.add_all([d1, d2])
         s.flush()
         s.add(Maintenance(device_id=d1.id, description="old-1"))
@@ -33,17 +40,18 @@ def setup_pair(idx: int):
 
 def check_end_state(d1_id, d2_id, idx, expect_new: bool):
     with SessionLocal() as s:
-        kept = s.get(Device, d1_id)
-        gone = s.get(Device, d2_id)
+        kept = get_device_detail(s, d1_id)
         assert kept.status == "active"
+        descriptions = {m.description for m in kept.maintenances}
+        assert "old-1" in descriptions and "old-2" in descriptions
+        assert (f"new-{idx}" in descriptions) is expect_new
+        # 记录中的设备 ID 显示为保留 ID
+        assert all(m.device_id == d1_id for m in kept.maintenances)
+    with SessionLocal() as s:
+        gone = get_device_detail(s, d2_id)
         assert gone.status == "removed" and gone.merged_into_id == d1_id
-        rows = s.scalars(
-            select(Maintenance.description).where(
-                Maintenance.device_id == d1_id
-            )
-        ).all()
-        assert "old-1" in rows and "old-2" in rows
-        assert (f"new-{idx}" in rows) is expect_new
+        # 被移除 ID 查不到这些检修
+        assert gone.maintenances == []
 
 
 def mode_a_maint_first(idx: int):

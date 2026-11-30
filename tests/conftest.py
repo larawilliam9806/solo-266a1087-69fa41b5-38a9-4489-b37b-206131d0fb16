@@ -64,7 +64,10 @@ def make_device(db, serial: str, status: str = "active", **kwargs) -> Device:
 
 
 def make_maintenance(db, device_id: uuid.UUID, description: str = "检修") -> Maintenance:
+    """直接造检修记录；同步维护设备上的检修计数（与服务层一致）。"""
     record = Maintenance(device_id=device_id, description=description)
     db.add(record)
+    device = db.get(Device, device_id)
+    device.maintenance_count += 1
     db.flush()
     return record

@@ -7,12 +7,15 @@ from sqlalchemy import text
 
 from app.database import Base, engine
 from app.exceptions import DomainError
+from app.migrate import run_migrations
 from app.routers import router
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(bind=engine)
+    # 兼容既有数据卷的幂等增量迁移（补列/回填/补索引）
+    run_migrations(engine)
     yield
 
 
